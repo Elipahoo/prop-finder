@@ -83,7 +83,7 @@ def current_season():
 
 def game_log(pid, market, debug=False):
     """List of (date, opp_abbr, value), oldest first."""
-    anchor, target = MARKETS[market]
+    anchor, target = ("CAR", "CAR") if market == "carries" else MARKETS[market]
     year = current_season()
     rows = []
     for season in range(year - SEASONS_BACK + 1, year + 1):
@@ -105,7 +105,7 @@ def game_log(pid, market, debug=False):
                     m = meta.get(e["eventId"])
                     v = to_num(e["stats"][j]) if m else None
                     if v is not None:
-                        rows.append((m["gameDate"], m["opponent"]["abbreviation"], v))
+                        rows.append((m["gameDate"], m["opponent"]["abbreviation"], v, e["eventId"]))
     return sorted(rows)
 
 
@@ -160,6 +160,22 @@ def explain(r, report):
     if abs(trend) > 0.2 * max(st.mean(last10), 1):
         out.append(f"The last 3 games are well {'above' if trend > 0 else 'below'} the 10-game average, "
                    "so the player's role may be changing.")
+    a = r.get("adjust")
+    if a:
+        text = f"Projection moved from {a['before']:.1f} to {r['projection']:.1f} because {a['name']} is out."
+        if a["n"]:
+            text += f" In {a['n']} game(s) without him, averaged {a['without_avg']:.1f}"
+            text += f" (with him: {a['with_avg']:.1f})." if a["with_avg"] is not None else "."
+        else:
+            text += " There are no past games without him to compare."
+        out.insert(0, text)
+        out.insert(1, f"Against {r['opponent']} without him: {a['vs_avg']:.1f} over {a['vs_n']} game(s)."
+                   if a["vs_n"] else f"No games against {r['opponent']} without him.")
+        if a["extra"]:
+            out.insert(2, f"Workload estimate: assumes half of his {a['usage']:.1f} carries, "
+                          f"worth about {a['extra']:.1f} yards. This is an assumption, not data.")
+        if a["unresolved"]:
+            out.insert(0, "Not enough data to adjust for the injury, so treat this edge as unreliable.")
     if report is None:
         out.append("Injury data couldn't be loaded, so check injuries yourself.")
         return out
@@ -184,6 +200,72 @@ def explain(r, report):
     return out
 
 
+# ---------- injured teammate adjustment ----------
+CARRY_SHARE = 0.5   # assumed share of an injured back's carries (used when there's little data)
+PRIOR_GAMES = 4     # "without him" games count for half once there are this many
+
+
+def games_played(pid):
+    """IDs of the regular season and playoff games a player appeared in."""
+    year, ids = current_season(), set()
+    for season in range(year - SEASONS_BACK + 1, year + 1):
+        for stype in (gamelog_raw(pid, season) or {}).get("seasonTypes", []):
+            if "preseason" not in stype.get("displayName", "").lower():
+                for cat in stype.get("categories", []):
+                    ids.update(e["eventId"] for e in cat.get("events", []))
+    return ids
+
+
+def teammate_adjust(pid, team, market, rows, mu, opp, report, index):
+    """Returns (new projection, details) for the busiest injured teammate, or (mu, None)."""
+    rushing = market == "player_rush_yds"
+    positions = ("RB",) if rushing else ("WR", "TE", "RB")
+    usage_stat = "carries" if rushing else "player_receptions"
+    best = None
+    for p in (report or {}).get(team, []):
+        if p["status"] not in SIT or p["pos"] not in positions:
+            continue
+        ids = [i for i, t in index.get(norm(p["name"]), []) if t == team]
+        if not ids or ids[0] == pid:
+            continue
+        played = games_played(ids[0])
+        # Long absences are already part of recent form, so don't count them twice.
+        if not any(g[3] in played for g in rows[-6:]):
+            continue
+        usage = [g[2] for g in game_log(ids[0], usage_stat)][-6:]
+        if usage and (best is None or st.mean(usage) > best[0]):
+            best = (st.mean(usage), p["name"], played)
+    if not best:
+        return mu, None
+
+    usage, name, played = best
+    first = next(i for i, g in enumerate(rows) if g[3] in played)
+    since = rows[first:]
+    without = [g for g in since if g[3] not in played]
+    with_him = [g[2] for g in since if g[3] in played]
+    vs = [g[2] for g in without if g[1] == opp]
+
+    estimate, extra = mu, 0.0
+    if rushing and not game_log(pid, "player_pass_yds"):   # not for quarterbacks
+        carries = game_log(pid, "carries")[-10:]
+        total = sum(g[2] for g in carries)
+        if carries and total / len(carries) >= 4:
+            ypc = sum(g[2] for g in rows[-10:]) / total
+            extra = CARRY_SHARE * usage * ypc
+            estimate = mu + extra
+
+    n = len(without)
+    weight = n / (n + PRIOR_GAMES)
+    new = weight * st.mean([g[2] for g in without]) + (1 - weight) * estimate if n else estimate
+    return new, {
+        "name": name, "before": mu, "n": n, "extra": extra, "usage": usage,
+        "without_avg": st.mean([g[2] for g in without]) if n else None,
+        "with_avg": st.mean(with_him) if with_him else None,
+        "vs_n": len(vs), "vs_avg": st.mean(vs) if vs else None,
+        "unresolved": n == 0 and extra == 0,
+    }
+
+
 # ---------- model ----------
 def norm_cdf(x):
     return 0.5 * (1 + math.erf(x / math.sqrt(2)))
@@ -200,13 +282,13 @@ def defender_adjustment(pid, opp_abbr):
 
 
 def project(rows, opp):
-    vals = [v for _, _, v in rows]
+    vals = [r[2] for r in rows]
     if len(vals) < 5:
         return None
     recent = vals[-RECENT_N:][::-1]
     weights = [DECAY ** i for i in range(len(recent))]
     mu_recent = sum(x * w for x, w in zip(recent, weights)) / sum(weights)
-    vs_opp = [v for _, o, v in rows if o == opp]
+    vs_opp = [r[2] for r in rows if r[1] == opp]
     n = len(vs_opp)
     mu_opp = st.mean(vs_opp) if n else mu_recent
     mu = (n * mu_opp + OPP_PRIOR_K * mu_recent) / (n + OPP_PRIOR_K)
@@ -260,6 +342,10 @@ def find_edges(min_edge=0.05, max_gap=0.35, debug=False, log=print):
     log("Loading NFL rosters...")
     abbr, index = build_roster_index()
     results, missed, skipped = [], set(), 0
+    try:
+        injuries = get_injuries()
+    except Exception:
+        injuries = None
     log("Loading FanDuel props and player history...")
     for ev, market, player, line, px in fanduel_props(MARKETS):
         STATS["FanDuel props"] += 1
@@ -286,6 +372,12 @@ def find_edges(min_edge=0.05, max_gap=0.35, debug=False, log=print):
         STATS["props analyzed"] += 1
         mu, sd, n_opp = proj
         mu *= defender_adjustment(pid, opp)
+        try:
+            mu, adj = teammate_adjust(pid, team, market, log_rows, mu, opp, injuries, index)
+        except Exception as e:
+            adj = None
+            STATS["lookup errors"] += 1
+            STATS["last lookup error"] = type(e).__name__
         gap = abs(mu - line) / max(line, 1.0)
         if gap > max_gap:
             skipped += 1
@@ -304,8 +396,8 @@ def find_edges(min_edge=0.05, max_gap=0.35, debug=False, log=print):
                     "odds": px[side], "projection": mu, "edge": edge, "gap": gap,
                     "ev": p * payout(px[side]) - (1 - p), "games_vs_opp": n_opp,
                     "opponent": opp, "kickoff": ev["commence_time"], "team": team,
-                    "history": [v for _, _, v in log_rows],
-                    "vs_opp_avg": st.mean(vs) if (vs := [v for _, o, v in log_rows if o == opp]) else None,
+                    "history": [g[2] for g in log_rows], "adjust": adj,
+                    "vs_opp_avg": st.mean(vs) if (vs := [g[2] for g in log_rows if g[1] == opp]) else None,
                 })
 
     results.sort(key=lambda r: r["edge"], reverse=True)
