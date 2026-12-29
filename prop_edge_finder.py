@@ -313,11 +313,17 @@ def odds_get(path, **params):
     return r.json()
 
 
-def fanduel_props(markets):
+def list_games():
+    """Upcoming games. The events list costs no credits."""
     now = dt.datetime.now(dt.timezone.utc)
     fmt = "%Y-%m-%dT%H:%M:%SZ"
     events = odds_get("/events", commenceTimeFrom=now.strftime(fmt),
                  commenceTimeTo=(now + dt.timedelta(days=DAYS_AHEAD)).strftime(fmt))
+    return events
+
+
+def fanduel_props(markets, event_ids=None):
+    events = [e for e in list_games() if event_ids is None or e["id"] in event_ids]
     STATS["games found"] = len(events)
     for ev in events:
         d = odds_get(f"/events/{ev['id']}/odds", regions="us",
@@ -332,7 +338,7 @@ def fanduel_props(markets):
                         yield ev, mk["key"], player, point, sides
 
 
-def find_edges(min_edge=0.05, max_gap=0.35, debug=False, log=print):
+def find_edges(min_edge=0.05, max_gap=0.35, debug=False, log=print, event_ids=None):
     """Returns (results as a list of dicts, skipped count, unmatched players)."""
     if not ODDS_KEY:
         raise RuntimeError("Set ODDS_API_KEY first.")
@@ -347,7 +353,7 @@ def find_edges(min_edge=0.05, max_gap=0.35, debug=False, log=print):
     except Exception:
         injuries = None
     log("Loading FanDuel props and player history...")
-    for ev, market, player, line, px in fanduel_props(MARKETS):
+    for ev, market, player, line, px in fanduel_props(MARKETS, event_ids):
         STATS["FanDuel props"] += 1
         try:
             cands = [c for c in index.get(norm(player), [])
@@ -395,7 +401,7 @@ def find_edges(min_edge=0.05, max_gap=0.35, debug=False, log=print):
                     "player": player, "market": market, "side": side, "line": line,
                     "odds": px[side], "projection": mu, "edge": edge, "gap": gap,
                     "ev": p * payout(px[side]) - (1 - p), "games_vs_opp": n_opp,
-                    "opponent": opp, "kickoff": ev["commence_time"], "team": team,
+                    "opponent": opp, "kickoff": ev["commence_time"], "event_id": ev["id"], "team": team,
                     "history": [g[2] for g in log_rows], "adjust": adj,
                     "vs_opp_avg": st.mean(vs) if (vs := [g[2] for g in log_rows if g[1] == opp]) else None,
                 })
