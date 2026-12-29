@@ -35,20 +35,32 @@ NAMES = {"player_pass_yds": "Passing yards", "player_pass_tds": "Passing TDs",
 
 st.markdown("""<style>
 @import url('https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;800&display=swap');
-h1,h2,h3 {font-family:'Barlow Condensed',sans-serif !important}
+.stApp {background:radial-gradient(circle at 10% 0%,#4c1d95 0,transparent 45%),
+  radial-gradient(circle at 95% 20%,#0e7490 0,transparent 40%),#0b0b23}
+h1,h2,h3 {font-family:'Barlow Condensed',sans-serif !important;text-transform:uppercase}
 .block-container {max-width:1100px}
-.hero {background:repeating-linear-gradient(90deg,#14532d 0 80px,#166534 80px 160px);
-  color:#fff;padding:2rem;border-radius:16px;border-bottom:6px solid #facc15}
-.hero h1 {color:#fff;margin:0;padding:0;font-size:3.2rem;text-transform:uppercase}
-.card {background:#0f1f17;color:#f8fafc;border:1px solid #2f5d43;border-top:5px solid #facc15;
-  border-radius:14px;padding:1.1rem;margin-bottom:1rem;min-height:215px}
-.card .who {font:800 1.7rem 'Barlow Condensed',sans-serif}
-.card .muted {color:#a7b8ad;font-size:.85rem}
-.tag {display:inline-block;padding:.15rem .7rem;border-radius:99px;font-weight:700;margin:.5rem 0}
-.over {background:#4ade80;color:#052e16} .under {background:#60a5fa;color:#0b1f3a}
-.edge {font:800 2.4rem 'Barlow Condensed',sans-serif;color:#facc15}
-div.stButton > button {width:100%;border-radius:12px;padding:.8rem;border:1px solid #2f5d43}
-div.stButton > button p {white-space:pre-line}
+.hero {background:linear-gradient(110deg,#ff2e88,#ff8a00 55%,#ffd600);color:#16062b;
+  padding:2rem;border-radius:22px;font-weight:600;box-shadow:0 12px 40px #ff2e8855}
+.hero h1 {color:#16062b;margin:0;padding:0;font-size:3.4rem}
+.card {background:#fff;color:#14142b;border-radius:18px;padding:1.1rem;margin-bottom:1rem;
+  min-height:215px;border-top:8px solid #ff2e88;box-shadow:0 10px 30px #0007}
+.card .who {font:800 1.8rem 'Barlow Condensed',sans-serif}
+.card .muted {color:#55557a;font-size:.85rem}
+.tag {display:inline-block;padding:.2rem .8rem;border-radius:99px;font-weight:800;margin:.5rem 0}
+.over {background:#b6ff3b;color:#14300a} .under {background:#29e3ff;color:#062a3a}
+.edge {font:800 2.5rem 'Barlow Condensed',sans-serif;color:#e0006c}
+.match {display:flex;align-items:center;justify-content:space-between;border-radius:20px 20px 0 0;
+  padding:1.1rem;border:2px solid #ffffff55;color:#fff;text-shadow:0 2px 6px #000}
+.team {width:42%;text-align:center;font:800 1.35rem 'Barlow Condensed',sans-serif;text-transform:uppercase}
+.logo {width:86px;height:86px;margin:0 auto .5rem;border-radius:50%;background:#fff;
+  display:flex;align-items:center;justify-content:center;box-shadow:0 6px 18px #0008}
+.logo img {width:72px;height:72px}
+.vs {font:800 1.6rem 'Barlow Condensed',sans-serif}
+.kick {background:#fff;color:#14142b;text-align:center;font-weight:700;padding:.45rem;
+  border-radius:0 0 20px 20px;margin-bottom:.5rem}
+div.stButton > button {width:100%;border-radius:99px;font-weight:700;border:0;color:#16062b;
+  background:linear-gradient(90deg,#ffd600,#ff8a00)}
+div.stButton > button:disabled {background:#4a4a70;color:#cfcfe6}
 </style>
 <div class="hero"><h1>🏈 NFL Prop Edge Finder</h1>
 <div>FanDuel player props compared with recent form, matchup history and injuries.</div></div>
@@ -100,6 +112,36 @@ def pull(s, event_id=None):
     finally:
         s["credits"] = pef.STATS.get("credits left", s["credits"])
         s["lock"].release()
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def teams():
+    """Team name -> logo and colour from ESPN (no Odds API credits)."""
+    out = {}
+    for t in pef.get(pef.ESPN_TEAMS)["sports"][0]["leagues"][0]["teams"]:
+        t = t["team"]
+        logos = t.get("logos") or [{}]
+        out[t["displayName"]] = {"logo": logos[0].get("href", ""), "color": "#" + t.get("color", "333366")}
+    return out
+
+
+def matchup(g, n):
+    try:
+        info = teams()
+    except Exception:
+        info = {}
+    away, home = (info.get(g[k], {"logo": "", "color": "#333366"}) for k in ("away_team", "home_team"))
+    def side(name, t):
+        img = f'<img src="{t["logo"]}" alt="">' if t["logo"] else "🏈"
+        return f'<div class="team"><div class="logo">{img}</div>{html.escape(name)}</div>'
+    kick = pd.Timestamp(g["commence_time"]).tz_convert(EASTERN)
+    st.markdown(f"""<div class="match" style="background:linear-gradient(110deg,{away['color']} 48%,{home['color']} 52%)">
+{side(g['away_team'], away)}<div class="vs">@</div>{side(g['home_team'], home)}</div>
+<div class="kick">{kick:%a %b %d, %I:%M %p} ET · {n} picks</div>""", unsafe_allow_html=True)
+
+
+def choose(game_id):
+    st.session_state["game"] = game_id
 
 
 def start(s, event_id=None):
@@ -186,31 +228,19 @@ if s["when"]:
     st.caption(f"Full slate pulled {s['when']:%a %b %d, %I:%M %p} ET"
                + (f" · {s['credits']} credits left" if s["credits"] else ""))
 
-st.header("Pick a game")
 slate = [g for g in slate if pd.Timestamp(g["commence_time"]) > now_utc]
-cols = st.columns(3)
-for i, g in enumerate(slate):
-    kick = pd.Timestamp(g["commence_time"]).tz_convert(EASTERN)
-    n = sum(r["event_id"] == g["id"] for r in view)
-    label = f"{g['away_team']} @ {g['home_team']}\n{kick:%a %b %d, %I:%M %p} · {n} picks"
-    if cols[i % 3].button(label, key=g["id"]):
-        st.session_state["game"] = g["id"]
-
 game = next((g for g in slate if g["id"] == st.session_state.get("game")), None)
 if game:
-    st.header(f"{game['away_team']} @ {game['home_team']}")
+    st.button("← All games", on_click=choose, args=(None,))
     picks = [r for r in view if r["event_id"] == game["id"]]
+    matchup(game, len(picks))
     last = s["game_pulled"].get(game["id"]) or s["when"]
     s["updates"] = [t for t in s["updates"] if now - t < dt.timedelta(days=1)]
     fresh = last is not None and now - last < dt.timedelta(hours=GAME_WAIT_HOURS)
-    a, b = st.columns(2)
-    if a.button("Update this game (up to 5 credits)",
-                disabled=busy or fresh or len(s["updates"]) >= DAILY_UPDATES):
+    if st.button("Update this game (up to 5 credits)",
+                 disabled=busy or fresh or len(s["updates"]) >= DAILY_UPDATES):
         s["updates"].append(now)
         start(s, game["id"])
-        st.rerun()
-    if b.button("Close game"):
-        del st.session_state["game"]
         st.rerun()
     if last:
         st.caption(f"These lines are from {last:%a %I:%M %p} ET. Updates unlock after "
@@ -220,9 +250,16 @@ if game:
         details(picks, report)
     else:
         st.info("No picks for this game with these filters.")
-elif view:
-    st.header("Every pick")
-    details(view, report)
+else:
+    st.header("Pick a game")
+    cols = st.columns(2)
+    for i, g in enumerate(slate):
+        with cols[i % 2]:
+            matchup(g, sum(r["event_id"] == g["id"] for r in view))
+            st.button("See best lines", key=g["id"], on_click=choose, args=(g["id"],))
+    if view:
+        st.header("Every pick")
+        details(view, report)
 
 st.caption("A research tool, not betting advice. The model is untested.")
 if busy:
