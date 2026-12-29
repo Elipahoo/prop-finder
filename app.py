@@ -145,8 +145,10 @@ if not view:
     st.info("Nothing matches. Try a lower minimum edge or a different stat.")
     st.stop()
 
+if not hasattr(pef, "teammate_adjust"):
+    st.warning("prop_edge_finder.py is out of date, so edges are NOT adjusted for injured teammates.")
 st.subheader("Biggest gaps")
-for col, r in zip(st.columns(3), [r for r in view if not (r["adjust"] or {}).get("unresolved")][:3]):
+for col, r in zip(st.columns(3), [r for r in view if not (r.get("adjust") or {}).get("unresolved")][:3]):
     with col.container(border=True):
         st.markdown(f"### {r['player']}")
         st.markdown(f"**{r['side']} {r['line']}** {NAMES[r['market']].lower()} at {r['odds']:+d}")
