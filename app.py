@@ -37,7 +37,7 @@ NAMES = {
 
 
 @st.cache_resource
-def store_v4():
+def store_v5():
     """Latest results, shared by every visitor."""
     return {"rows": [], "when": None, "tried": None, "failed": False, "error": "", "stats": {}, "lock": threading.Lock()}
 
@@ -96,7 +96,7 @@ h1, h2, h3 { font-family: 'Barlow Condensed', sans-serif !important; }
 <p>Where FanDuel player props disagree most with recent form and matchup history.</p></div>
 """, unsafe_allow_html=True)
 
-s = store_v4()
+s = store_v5()
 if not pef.ODDS_KEY:
     st.error("ODDS_API_KEY is missing from Secrets.")
     st.stop()
@@ -146,7 +146,7 @@ if not view:
     st.stop()
 
 st.subheader("Biggest gaps")
-for col, r in zip(st.columns(3), view[:3]):
+for col, r in zip(st.columns(3), [r for r in view if not (r["adjust"] or {}).get("unresolved")][:3]):
     with col.container(border=True):
         st.markdown(f"### {r['player']}")
         st.markdown(f"**{r['side']} {r['line']}** {NAMES[r['market']].lower()} at {r['odds']:+d}")
