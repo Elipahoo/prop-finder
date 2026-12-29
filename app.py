@@ -37,9 +37,14 @@ NAMES = {
 
 
 @st.cache_resource
-def store():
+def store_v2():
     """Latest results, shared by every visitor."""
     return {"rows": [], "when": None, "tried": None, "failed": False, "lock": threading.Lock()}
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def injuries():
+    return pef.get_injuries()
 
 
 def refresh_if_stale(s):
@@ -77,7 +82,7 @@ h1, h2, h3 { font-family: 'Barlow Condensed', sans-serif !important; }
 <p>Where FanDuel player props disagree most with recent form and matchup history.</p></div>
 """, unsafe_allow_html=True)
 
-s = store()
+s = store_v2()
 if not pef.ODDS_KEY:
     st.error("ODDS_API_KEY is missing from Secrets.")
     st.stop()
@@ -86,6 +91,20 @@ refresh_if_stale(s)
 # Drop games that have already kicked off.
 now_utc = pd.Timestamp.now(tz="UTC")
 rows = [r for r in s["rows"] if pd.Timestamp(r["kickoff"]) > now_utc]
+try:
+    report = injuries()
+except Exception:
+    report = None
+    st.warning("Injury data couldn't be loaded. Check injuries before trusting any pick.")
+
+# Hide players who are unlikely to play, and note each pick's own status.
+kept = []
+for r in rows:
+    own = pef.injury_context(r, report)[0] if report else None
+    if not own or own["status"] not in pef.SIT:
+        kept.append({**r, "status": own["status"] if own else ""})
+rows = kept
+
 if not rows:
     st.info("No upcoming props right now. Lines usually appear a few days before kickoff.")
     st.stop()
@@ -115,15 +134,22 @@ for col, r in zip(st.columns(3), view[:3]):
         st.markdown(f"**{r['side']} {r['line']}** {NAMES[r['market']].lower()} at {r['odds']:+d}")
         st.metric("Edge", f"{r['edge']:.1%}")
         st.caption(f"Projection {r['projection']:.1f} against {r['opponent']}")
-        if r["edge"] > 0.20:
-            st.warning("Check injury news")
+        if r["status"]:
+            st.warning(f"Listed as {r['status'].lower()}")
+
+st.subheader("Why the lines look off")
+st.caption("Possible reasons based on stats and injuries. FanDuel doesn't publish why it sets a line.")
+for r in view[:15]:
+    with st.expander(f"{r['player']}: {r['side']} {r['line']} {NAMES[r['market']].lower()} "
+                     f"({r['edge']:.1%} edge)"):
+        st.markdown("\n".join(f"- {t}" for t in pef.explain(r, report)))
 
 st.subheader(f"All {len(view)} picks")
 table = pd.DataFrame([{
     "Player": r["player"], "Stat": NAMES[r["market"]], "Pick": f"{r['side']} {r['line']}",
     "Odds": r["odds"], "Projection": r["projection"], "Edge": r["edge"] * 100,
     "EV per $1": r["ev"], "Opponent": r["opponent"], "Games vs opp": r["games_vs_opp"],
-    "Check news": "Yes" if r["edge"] > 0.20 else "",
+    "Injury": r["status"],
 } for r in view])
 st.dataframe(table, hide_index=True, width="stretch", column_config={
     "Edge": st.column_config.ProgressColumn(format="%.1f%%", min_value=0, max_value=30),
