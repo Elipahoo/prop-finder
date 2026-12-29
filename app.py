@@ -1,10 +1,11 @@
-"""Streamlit web app for the NFL prop edge finder.
 
-Visitors see the latest saved results. Pulling fresh data spends Odds API credits,
-so the Refresh button is protected by a password you set in Streamlit's Secrets.
+"""
+NFL Prop Edge Finder website. No password: it refreshes itself when a visitor
+arrives and the data is older than REFRESH_HOURS (set in Streamlit Secrets).
 """
 import datetime as dt
 import os
+import threading
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -12,21 +13,21 @@ import streamlit as st
 
 import prop_edge_finder as pef
 
-st.set_page_config(page_title="NFL Prop Edge Finder", layout="wide")
+st.set_page_config(page_title="NFL Prop Edge Finder", page_icon="🏈", layout="wide")
 
 
-def secret(name):
-    """Read a value from Streamlit Secrets (or an environment variable when testing locally)."""
+def secret(name, default=""):
     try:
         return st.secrets[name]
     except Exception:
-        return os.environ.get(name, "")
+        return os.environ.get(name, default)
 
 
 pef.ODDS_KEY = secret("ODDS_API_KEY")
-APP_PASSWORD = secret("APP_PASSWORD")
-
-MARKET_NAMES = {
+# 120 hours keeps a full NFL slate roughly inside the free 500 credits a month.
+REFRESH_HOURS = float(secret("REFRESH_HOURS", 120))
+EASTERN = ZoneInfo("America/New_York")
+NAMES = {
     "player_pass_yds": "Passing yards",
     "player_pass_tds": "Passing TDs",
     "player_rush_yds": "Rushing yards",
@@ -37,75 +38,99 @@ MARKET_NAMES = {
 
 @st.cache_resource
 def store():
-    """One shared box that keeps the latest results for everyone until the app restarts."""
-    return {"df": None, "when": None, "skipped": 0, "missed": 0}
+    """Latest results, shared by every visitor."""
+    return {"rows": [], "when": None, "tried": None, "failed": False, "lock": threading.Lock()}
 
 
-def build_df(results):
-    rows = [
-        {
-            "Player": pl, "Market": MARKET_NAMES.get(mk, mk), "Pick": f"{side} {line}",
-            "Odds": price, "Line": line, "Projection": round(mu, 2),
-            "Edge %": round(edge * 100, 1), "EV per $1": round(ev, 2),
-            "Games vs opp": n, "Opponent": opp,
-        }
-        for edge, ev, pl, mk, side, line, price, mu, n, opp in results
-    ]
-    df = pd.DataFrame(rows)
-    if not df.empty:
-        df["Gap %"] = ((df["Projection"] - df["Line"]).abs() / df["Line"].clip(lower=1) * 100).round(0)
-    return df
+def refresh_if_stale(s):
+    now = dt.datetime.now(EASTERN)
+    wait = dt.timedelta(hours=1 if s["failed"] else REFRESH_HOURS)
+    if s["tried"] and now - s["tried"] < wait:
+        return
+    if not s["lock"].acquire(blocking=False):
+        st.info("New lines are being pulled right now. Reload in a few minutes.")
+        return
+    try:
+        s["tried"] = now
+        with st.spinner("Pulling fresh lines and player history. This takes a few minutes..."):
+            rows, _, _ = pef.find_edges(min_edge=0.02, max_gap=99, log=lambda m: None)
+        s["rows"], s["when"], s["failed"] = rows, now, False
+    except Exception as e:
+        s["failed"] = True
+        # Never show the raw error: it can contain your API key.
+        print("Refresh failed:", type(e).__name__)
+        st.error("Couldn't pull new lines. The site will try again in an hour.")
+    finally:
+        s["lock"].release()
 
+
+st.markdown("""<style>
+@import url('https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@700&display=swap');
+h1, h2, h3 { font-family: 'Barlow Condensed', sans-serif !important; }
+.block-container { max-width: 1100px; }
+.hero { background: #14532d; color: #fff; padding: 1.5rem; border-radius: 6px;
+        border-bottom: 6px solid #facc15; margin-bottom: 1rem; }
+.hero h1 { color: #fff; margin: 0; padding: 0; font-size: 2.8rem; }
+.hero p { margin: .3rem 0 0; }
+</style>
+<div class="hero"><h1>NFL Prop Edge Finder</h1>
+<p>Where FanDuel player props disagree most with recent form and matchup history.</p></div>
+""", unsafe_allow_html=True)
 
 s = store()
+if not pef.ODDS_KEY:
+    st.error("ODDS_API_KEY is missing from Secrets.")
+    st.stop()
+refresh_if_stale(s)
 
-st.title("NFL Prop Edge Finder")
-st.caption("FanDuel player props vs. recent form and head-to-head history. "
-           "A research tool, not betting advice. The model is untested, and big edges "
-           "usually mean injury or role news the model can't see.")
-
-# ---------- sidebar ----------
-with st.sidebar:
-    st.header("Filters")
-    min_edge = st.slider("Minimum edge (%)", 3, 30, 5)
-    max_gap = st.slider("Max gap between line and projection (%)", 10, 100, 35,
-                        help="Big gaps usually mean the book knows about an injury or a backup starting.")
-    markets = st.multiselect("Markets", list(MARKET_NAMES.values()), default=list(MARKET_NAMES.values()))
-    search = st.text_input("Search player")
-
-    st.header("Refresh data")
-    if not APP_PASSWORD:
-        st.warning("No APP_PASSWORD set in Secrets, so anyone can spend your Odds API credits.")
-    entered = st.text_input("Password", type="password")
-    can_refresh = (not APP_PASSWORD) or entered == APP_PASSWORD
-    if st.button("Refresh now (uses Odds API credits)", disabled=not can_refresh):
-        if not pef.ODDS_KEY:
-            st.error("ODDS_API_KEY is missing from Secrets.")
-        else:
-            with st.spinner("Pulling lines and player history. This takes a few minutes..."):
-                try:
-                    results, skipped, missed = pef.find_edges(min_edge=0.02, max_gap=99, log=lambda m: None)
-                    s["df"], s["skipped"], s["missed"] = build_df(results), skipped, len(missed)
-                    s["when"] = dt.datetime.now(ZoneInfo("America/New_York"))
-                except Exception as e:
-                    st.error(f"Refresh failed: {e}")
-
-# ---------- main page ----------
-df = s["df"]
-if df is None or df.empty:
-    st.info("No data yet. Enter the password in the sidebar and press Refresh.")
+# Drop games that have already kicked off.
+now_utc = pd.Timestamp.now(tz="UTC")
+rows = [r for r in s["rows"] if pd.Timestamp(r["kickoff"]) > now_utc]
+if not rows:
+    st.info("No upcoming props right now. Lines usually appear a few days before kickoff.")
     st.stop()
 
-st.write(f"Last updated: **{s['when']:%a %b %d, %I:%M %p} ET**. "
-         f"{s['missed']} players couldn't be matched to a roster.")
+st.caption(f"Lines pulled {s['when']:%a %b %d, %I:%M %p} ET. Check the current price on FanDuel.")
 
-view = df[(df["Edge %"] >= min_edge) & (df["Gap %"] <= max_gap) & (df["Market"].isin(markets))]
-if search:
-    view = view[view["Player"].str.contains(search, case=False)]
-view = view.sort_values("Edge %", ascending=False)
-view = view.assign(**{"Check news": view["Edge %"].apply(lambda e: "Yes" if e > 20 else "")})
+search = st.text_input("Search for a player", placeholder="Player name")
+market = st.pills("Stat", ["All"] + list(NAMES.values()), default="All") or "All"
+with st.expander("More filters"):
+    min_edge = st.slider("Minimum edge (%)", 3, 30, 5)
+    max_gap = st.slider("Max gap between line and projection (%)", 10, 100, 35,
+                        help="Big gaps often mean injury or role news the model can't see.")
 
-st.write(f"**{len(view)} props** match your filters.")
-st.dataframe(view.drop(columns=["Gap %"]), use_container_width=True, hide_index=True,
-             column_config={"Edge %": st.column_config.NumberColumn(format="%.1f%%"),
-                            "Odds": st.column_config.NumberColumn(format="%+d")})
+view = [r for r in rows
+        if r["edge"] * 100 >= min_edge and r["gap"] * 100 <= max_gap
+        and market in ("All", NAMES[r["market"]])
+        and search.lower() in r["player"].lower()]
+
+if not view:
+    st.info("Nothing matches. Try a lower minimum edge or a different stat.")
+    st.stop()
+
+st.subheader("Biggest gaps")
+for col, r in zip(st.columns(3), view[:3]):
+    with col.container(border=True):
+        st.markdown(f"### {r['player']}")
+        st.markdown(f"**{r['side']} {r['line']}** {NAMES[r['market']].lower()} at {r['odds']:+d}")
+        st.metric("Edge", f"{r['edge']:.1%}")
+        st.caption(f"Projection {r['projection']:.1f} against {r['opponent']}")
+        if r["edge"] > 0.20:
+            st.warning("Check injury news")
+
+st.subheader(f"All {len(view)} picks")
+table = pd.DataFrame([{
+    "Player": r["player"], "Stat": NAMES[r["market"]], "Pick": f"{r['side']} {r['line']}",
+    "Odds": r["odds"], "Projection": r["projection"], "Edge": r["edge"] * 100,
+    "EV per $1": r["ev"], "Opponent": r["opponent"], "Games vs opp": r["games_vs_opp"],
+    "Check news": "Yes" if r["edge"] > 0.20 else "",
+} for r in view])
+st.dataframe(table, hide_index=True, width="stretch", column_config={
+    "Edge": st.column_config.ProgressColumn(format="%.1f%%", min_value=0, max_value=30),
+    "Odds": st.column_config.NumberColumn(format="%+d"),
+    "Projection": st.column_config.NumberColumn(format="%.1f"),
+    "EV per $1": st.column_config.NumberColumn(format="%.2f"),
+})
+
+st.caption("A research tool, not betting advice. The model is untested, and big edges "
+           "usually mean it's missing something.")
