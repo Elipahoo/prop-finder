@@ -1,4 +1,3 @@
-
 """
 NFL prop edge finder: ESPN game logs + FanDuel lines (via The Odds API).
 
@@ -32,6 +31,7 @@ DECAY = 0.8         # each older game counts 80% as much as the one after it
 OPP_PRIOR_K = 12    # higher = trust opponent history less
 DAYS_AHEAD = 8      # only pull games starting in this window (saves credits)
 ESPN_INJURIES = "https://site.api.espn.com/apis/site/v2/sports/football/nfl/injuries"
+STATS = {}  # what happened in the last pull, shown on the website
 STATUS_ORDER = ["Out", "Doubtful", "Questionable", "Suspension", "Injured Reserve"]
 SIT = {"Out", "Doubtful", "Suspension", "Injured Reserve"}
 
@@ -223,14 +223,22 @@ def payout(american):
 
 
 # ---------- odds ----------
+def odds_get(path, **params):
+    r = requests.get(f"{ODDS}{path}", params={"apiKey": ODDS_KEY, **params}, timeout=20)
+    if "x-requests-remaining" in r.headers:
+        STATS["credits left"] = r.headers["x-requests-remaining"]
+    r.raise_for_status()
+    return r.json()
+
+
 def fanduel_props(markets):
     now = dt.datetime.now(dt.timezone.utc)
     fmt = "%Y-%m-%dT%H:%M:%SZ"
-    events = get(f"{ODDS}/events", apiKey=ODDS_KEY,
-                 commenceTimeFrom=now.strftime(fmt),
+    events = odds_get("/events", commenceTimeFrom=now.strftime(fmt),
                  commenceTimeTo=(now + dt.timedelta(days=DAYS_AHEAD)).strftime(fmt))
+    STATS["games found"] = len(events)
     for ev in events:
-        d = get(f"{ODDS}/events/{ev['id']}/odds", apiKey=ODDS_KEY, regions="us",
+        d = odds_get(f"/events/{ev['id']}/odds", regions="us",
                 bookmakers="fanduel", markets=",".join(markets), oddsFormat="american")
         for bk in d.get("bookmakers", []):
             for mk in bk["markets"]:
@@ -246,12 +254,15 @@ def find_edges(min_edge=0.05, max_gap=0.35, debug=False, log=print):
     """Returns (results as a list of dicts, skipped count, unmatched players)."""
     if not ODDS_KEY:
         raise RuntimeError("Set ODDS_API_KEY first.")
+    STATS.clear()
+    STATS.update({"games found": 0, "FanDuel props": 0, "props analyzed": 0, "lookup errors": 0})
     gamelog_raw.cache_clear()  # otherwise a long-running website reuses old stats
     log("Loading NFL rosters...")
     abbr, index = build_roster_index()
     results, missed, skipped = [], set(), 0
     log("Loading FanDuel props and player history...")
     for ev, market, player, line, px in fanduel_props(MARKETS):
+        STATS["FanDuel props"] += 1
         try:
             cands = [c for c in index.get(norm(player), [])
                      if c[1] in (ev["home_team"], ev["away_team"])]
@@ -266,10 +277,13 @@ def find_edges(min_edge=0.05, max_gap=0.35, debug=False, log=print):
             if not proj:
                 continue
         except Exception as e:
+            STATS["lookup errors"] += 1
+            STATS["last lookup error"] = type(e).__name__
             if debug:
                 log(f"skip {player} {e}")
             continue
 
+        STATS["props analyzed"] += 1
         mu, sd, n_opp = proj
         mu *= defender_adjustment(pid, opp)
         gap = abs(mu - line) / max(line, 1.0)
