@@ -5,6 +5,7 @@ arrives and the data is older than REFRESH_HOURS (set in Streamlit Secrets).
 import datetime as dt
 import os
 import threading
+import time
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -36,7 +37,7 @@ NAMES = {
 
 
 @st.cache_resource
-def store_v3():
+def store_v4():
     """Latest results, shared by every visitor."""
     return {"rows": [], "when": None, "tried": None, "failed": False, "error": "", "stats": {}, "lock": threading.Lock()}
 
@@ -46,36 +47,40 @@ def injuries():
     return pef.get_injuries()
 
 
-def refresh_if_stale(s):
-    if s["lock"].locked():
-        st.info("New lines are still being pulled. Reload in a few minutes.")
-        if not s["rows"]:
-            st.stop()
-        return
-    now = dt.datetime.now(EASTERN)
-    # Retry soon after a failure or an empty pull.
-    hours = 1 if s["failed"] else REFRESH_HOURS if s["rows"] else 3
-    if s["tried"] and now - s["tried"] < dt.timedelta(hours=hours):
-        return
-    if not s["lock"].acquire(blocking=False):
-        st.info("New lines are being pulled right now. Reload in a few minutes.")
-        return
+def pull(s):
+    """Runs in the background, so reloading the page can't cancel it. No st. calls here."""
     try:
-        s["tried"] = now
-        with st.spinner("Pulling fresh lines and player history. This takes a few minutes..."):
-            rows, _, _ = pef.find_edges(min_edge=0.02, max_gap=99, log=lambda m: None)
-        s["rows"], s["when"], s["failed"], s["error"] = rows, now, False, ""
+        rows, _, _ = pef.find_edges(min_edge=0.02, max_gap=99, log=lambda m: None)
+        s["rows"], s["when"], s["failed"], s["error"] = rows, dt.datetime.now(EASTERN), False, ""
     except Exception as e:
         s["failed"] = True
-        # Never show the raw error: it can contain your API key.
-        print("Refresh failed:", type(e).__name__)
+        # Never keep the raw error: it can contain your API key.
         code = getattr(getattr(e, "response", None), "status_code", None)
         reason = {401: "The Odds API rejected the request: check your key and remaining credits.",
                   429: "The Odds API says requests are coming too fast."}.get(code)
-        s["error"] = reason or f"{type(e).__name__}" + (f" (code {code})" if code else "")
+        s["error"] = reason or type(e).__name__ + (f" (code {code})" if code else "")
+        print("Refresh failed:", s["error"])
     finally:
         s["stats"] = dict(pef.STATS)
         s["lock"].release()
+
+
+def refresh_if_stale(s):
+    now = dt.datetime.now(EASTERN)
+    # Retry soon after a failure or an empty pull.
+    hours = 1 if s["failed"] else REFRESH_HOURS if s["rows"] else 3
+    stale = not s["tried"] or now - s["tried"] >= dt.timedelta(hours=hours)
+    if stale and s["lock"].acquire(blocking=False):
+        s["tried"] = now
+        pef.STATS.clear()
+        threading.Thread(target=pull, args=(s,), daemon=True).start()
+    if s["lock"].locked():
+        minutes = int((now - s["tried"]).total_seconds() // 60)
+        st.info(f"Pulling new lines. Running for {minutes} min. This page updates by itself.")
+        st.write("Progress:", dict(pef.STATS))
+        if not s["rows"]:
+            time.sleep(10)
+            st.rerun()
 
 
 st.markdown("""<style>
@@ -91,7 +96,7 @@ h1, h2, h3 { font-family: 'Barlow Condensed', sans-serif !important; }
 <p>Where FanDuel player props disagree most with recent form and matchup history.</p></div>
 """, unsafe_allow_html=True)
 
-s = store_v3()
+s = store_v4()
 if not pef.ODDS_KEY:
     st.error("ODDS_API_KEY is missing from Secrets.")
     st.stop()
