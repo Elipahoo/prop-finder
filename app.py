@@ -1,4 +1,3 @@
-
 """
 NFL Prop Edge Finder website. No password: it refreshes itself when a visitor
 arrives and the data is older than REFRESH_HOURS (set in Streamlit Secrets).
@@ -48,6 +47,11 @@ def injuries():
 
 
 def refresh_if_stale(s):
+    if s["lock"].locked():
+        st.info("New lines are still being pulled. Reload in a few minutes.")
+        if not s["rows"]:
+            st.stop()
+        return
     now = dt.datetime.now(EASTERN)
     # Retry soon after a failure or an empty pull.
     hours = 1 if s["failed"] else REFRESH_HOURS if s["rows"] else 3
