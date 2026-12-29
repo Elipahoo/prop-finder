@@ -31,6 +31,9 @@ RECENT_N = 10       # games used for recent form
 DECAY = 0.8         # each older game counts 80% as much as the one after it
 OPP_PRIOR_K = 12    # higher = trust opponent history less
 DAYS_AHEAD = 8      # only pull games starting in this window (saves credits)
+ESPN_INJURIES = "https://site.api.espn.com/apis/site/v2/sports/football/nfl/injuries"
+STATUS_ORDER = ["Out", "Doubtful", "Questionable", "Suspension", "Injured Reserve"]
+SIT = {"Out", "Doubtful", "Suspension", "Injured Reserve"}
 
 
 def get(url, **params):
@@ -104,6 +107,81 @@ def game_log(pid, market, debug=False):
                     if v is not None:
                         rows.append((m["gameDate"], m["opponent"]["abbreviation"], v))
     return sorted(rows)
+
+
+# ---------- injuries ----------
+def get_injuries():
+    """Team name -> list of injured players. Free (no Odds API credits)."""
+    report = {}
+    for team in get(ESPN_INJURIES)["injuries"]:
+        for i in team.get("injuries", []):
+            a = i.get("athlete", {})
+            if i.get("status") in STATUS_ORDER and a.get("displayName"):
+                report.setdefault(team.get("displayName"), []).append({
+                    "name": a["displayName"], "status": i["status"],
+                    "pos": a.get("position", {}).get("abbreviation", ""),
+                    "part": i.get("details", {}).get("type", ""),
+                })
+    if not report:
+        raise ValueError("Empty injury report")
+    return report
+
+
+def injury_context(r, report):
+    """Returns (the player's own injury or None, injured QB/RB/WR/TE teammates)."""
+    own, mates = None, []
+    for p in report.get(r["team"], []):
+        if norm(p["name"]) == norm(r["player"]):
+            own = p
+        elif p["pos"] in ("QB", "RB", "WR", "TE"):
+            mates.append(p)
+    mates.sort(key=lambda p: STATUS_ORDER.index(p["status"]))
+    return own, mates
+
+
+def describe(p):
+    extra = f", {p['part'].lower()}" if p["part"] else ""
+    return f"{p['name']} ({p['pos']}, {p['status'].lower()}{extra})"
+
+
+def explain(r, report):
+    """Plain-English evidence for the pick and possible reasons for the gap."""
+    values, line = r["history"], r["line"]
+    last10, last5 = values[-10:], values[-5:]
+    over = r["side"] == "Over"
+    hits = sum(v > line if over else v < line for v in last10)
+    out = [f"Projection is {r['projection']:.1f} against a line of {line}.",
+           f"Averaged {st.mean(last5):.1f} over the last {len(last5)} games, and finished "
+           f"{r['side'].lower()} this line in {hits} of the last {len(last10)}."]
+    if r["vs_opp_avg"] is not None:
+        out.append(f"Averaged {r['vs_opp_avg']:.1f} in {r['games_vs_opp']} game(s) vs {r['opponent']} "
+                   "(a small sample).")
+    trend = st.mean(values[-3:]) - st.mean(last10)
+    if abs(trend) > 0.2 * max(st.mean(last10), 1):
+        out.append(f"The last 3 games are well {'above' if trend > 0 else 'below'} the 10-game average, "
+                   "so the player's role may be changing.")
+    if report is None:
+        out.append("Injury data couldn't be loaded, so check injuries yourself.")
+        return out
+
+    own, mates = injury_context(r, report)
+    if own:
+        out.append(f"Player is listed: {describe(own)}. The line may allow for limited snaps.")
+    for p in mates[:4]:
+        note = ""
+        if p["pos"] == "QB" and ("reception" in r["market"]):
+            note = " If he is the usual starter, a backup QB could lower receiving numbers."
+        elif p["pos"] in ("WR", "TE") and "reception" in r["market"]:
+            note = " This could mean more targets for this player."
+        elif p["pos"] == "RB" and ("rush" in r["market"] or "reception" in r["market"]):
+            note = " This could change how much work this player gets."
+        elif p["pos"] in ("WR", "TE") and "pass" in r["market"]:
+            note = " Missing a pass catcher could lower passing numbers."
+        out.append(f"Teammate: {describe(p)}.{note}")
+    if not own and not mates:
+        out.append("No injury explanation found. The gap could come from the opposing defense, weather "
+                   "or news the model can't see, or the model could simply be wrong.")
+    return out
 
 
 # ---------- model ----------
@@ -183,7 +261,8 @@ def find_edges(min_edge=0.05, max_gap=0.35, debug=False, log=print):
             pid, team = cands[0]
             opp_name = ev["away_team"] if team == ev["home_team"] else ev["home_team"]
             opp = abbr.get(opp_name)
-            proj = project(game_log(pid, market, debug), opp)
+            log_rows = game_log(pid, market, debug)
+            proj = project(log_rows, opp)
             if not proj:
                 continue
         except Exception as e:
@@ -210,7 +289,9 @@ def find_edges(min_edge=0.05, max_gap=0.35, debug=False, log=print):
                     "player": player, "market": market, "side": side, "line": line,
                     "odds": px[side], "projection": mu, "edge": edge, "gap": gap,
                     "ev": p * payout(px[side]) - (1 - p), "games_vs_opp": n_opp,
-                    "opponent": opp, "kickoff": ev["commence_time"],
+                    "opponent": opp, "kickoff": ev["commence_time"], "team": team,
+                    "history": [v for _, _, v in log_rows],
+                    "vs_opp_avg": st.mean(vs) if (vs := [v for _, o, v in log_rows if o == opp]) else None,
                 })
 
     results.sort(key=lambda r: r["edge"], reverse=True)
@@ -227,10 +308,15 @@ def main():
         results, skipped, missed = find_edges(a.min_edge, a.max_gap, a.debug)
     except RuntimeError as e:
         raise SystemExit(str(e))
+    try:
+        report = get_injuries()
+    except Exception:
+        report = None
     for r in results:
         flag = "  <-- CHECK INJURY/ROLE NEWS" if r["edge"] > 0.20 else ""
         print(f"{r['edge']:6.1%} {r['ev']:6.2f}  {r['player']} | {r['market']} | {r['side']} {r['line']} "
               f"({r['odds']:+d}) | {r['projection']:.1f} | {r['games_vs_opp']} vs {r['opponent']}{flag}")
+        print("      " + " ".join(explain(r, report)))
     print(f"\n{len(results)} edges, {skipped} props skipped, {len(missed)} players unmatched.")
 
 
