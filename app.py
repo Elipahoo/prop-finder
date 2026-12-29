@@ -37,9 +37,9 @@ NAMES = {
 
 
 @st.cache_resource
-def store_v2():
+def store_v3():
     """Latest results, shared by every visitor."""
-    return {"rows": [], "when": None, "tried": None, "failed": False, "lock": threading.Lock()}
+    return {"rows": [], "when": None, "tried": None, "failed": False, "error": "", "stats": {}, "lock": threading.Lock()}
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -49,8 +49,9 @@ def injuries():
 
 def refresh_if_stale(s):
     now = dt.datetime.now(EASTERN)
-    wait = dt.timedelta(hours=1 if s["failed"] else REFRESH_HOURS)
-    if s["tried"] and now - s["tried"] < wait:
+    # Retry soon after a failure or an empty pull.
+    hours = 1 if s["failed"] else REFRESH_HOURS if s["rows"] else 3
+    if s["tried"] and now - s["tried"] < dt.timedelta(hours=hours):
         return
     if not s["lock"].acquire(blocking=False):
         st.info("New lines are being pulled right now. Reload in a few minutes.")
@@ -59,13 +60,17 @@ def refresh_if_stale(s):
         s["tried"] = now
         with st.spinner("Pulling fresh lines and player history. This takes a few minutes..."):
             rows, _, _ = pef.find_edges(min_edge=0.02, max_gap=99, log=lambda m: None)
-        s["rows"], s["when"], s["failed"] = rows, now, False
+        s["rows"], s["when"], s["failed"], s["error"] = rows, now, False, ""
     except Exception as e:
         s["failed"] = True
         # Never show the raw error: it can contain your API key.
         print("Refresh failed:", type(e).__name__)
-        st.error("Couldn't pull new lines. The site will try again in an hour.")
+        code = getattr(getattr(e, "response", None), "status_code", None)
+        reason = {401: "The Odds API rejected the request: check your key and remaining credits.",
+                  429: "The Odds API says requests are coming too fast."}.get(code)
+        s["error"] = reason or f"{type(e).__name__}" + (f" (code {code})" if code else "")
     finally:
+        s["stats"] = dict(pef.STATS)
         s["lock"].release()
 
 
@@ -82,7 +87,7 @@ h1, h2, h3 { font-family: 'Barlow Condensed', sans-serif !important; }
 <p>Where FanDuel player props disagree most with recent form and matchup history.</p></div>
 """, unsafe_allow_html=True)
 
-s = store_v2()
+s = store_v3()
 if not pef.ODDS_KEY:
     st.error("ODDS_API_KEY is missing from Secrets.")
     st.stop()
@@ -106,7 +111,11 @@ for r in rows:
 rows = kept
 
 if not rows:
-    st.info("No upcoming props right now. Lines usually appear a few days before kickoff.")
+    if s["error"]:
+        st.error(f"The last pull failed. {s['error']} It will retry after an hour.")
+    else:
+        st.info("The last pull produced no upcoming picks. The site will retry after 3 hours.")
+    st.write("Details from the last pull:", s["stats"])
     st.stop()
 
 st.caption(f"Lines pulled {s['when']:%a %b %d, %I:%M %p} ET. Check the current price on FanDuel.")
