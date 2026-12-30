@@ -66,7 +66,23 @@ div.stButton > button:disabled {background:#4a4a70;color:#cfcfe6}
   padding:.7rem .9rem;margin:-.5rem 0 1rem;font-size:.86rem}
 .q {background:#ffd600;color:#14142b;font-weight:800;border-radius:6px;padding:.15rem .5rem;margin-left:.3rem}
 section[data-testid="stSidebar"] {background:#14143a}
-section[data-testid="stSidebar"] button p {font-size:.85rem;line-height:1.9}
+[data-testid="stExpandSidebarButton"],[data-testid="stSidebarCollapsedControl"] button
+  {width:auto !important;padding:.3rem .8rem;border-radius:99px;background:#ffd600;color:#16062b}
+[data-testid="stExpandSidebarButton"]::after,[data-testid="stSidebarCollapsedControl"] button::after
+  {content:"All games";font-weight:800;margin-left:.35rem;white-space:nowrap;color:#16062b}
+[data-testid="stExpandSidebarButton"] span {color:#16062b}
+section[data-testid="stSidebar"] div.stButton > button {width:100%;height:124px;border-radius:14px;
+  padding:.6rem 1rem;justify-content:flex-start;text-align:left;background:#23235a;color:#fff;
+  border:2px solid #3d3d85}
+section[data-testid="stSidebar"] div.stButton > button:hover {border-color:#ffd600}
+section[data-testid="stSidebar"] div.stButton > button[kind="primary"] {border-color:#ffd600;background:#5b1d6e}
+section[data-testid="stSidebar"] div.stButton > button p {font-size:.95rem;font-weight:700;
+  line-height:2.1;text-align:left;white-space:pre-line}
+section[data-testid="stSidebar"] button p img {width:26px !important;height:26px !important;
+  max-height:26px !important;object-fit:contain;vertical-align:middle;margin-right:.6rem;
+  background:#fff;border-radius:50%;padding:2px}
+section[data-testid="stSidebar"] .st-key-home button {height:auto;justify-content:center;
+  background:#ffd600;color:#16062b;border:0}
 </style>
 """, unsafe_allow_html=True)
 
@@ -175,14 +191,15 @@ def sidebar(slate, current):
         info = {}
     def label(name):
         logo = info.get(name, {}).get("logo")
-        return f"![]({logo}) {name}" if logo else name
+        short = name.split()[-1]  # nickname only, so every box has the same three lines
+        return f"![]({logo}) {short}" if logo else short
     with st.sidebar:
-        st.button("🏈 All NFL picks", on_click=choose, args=(None,), key="home")
+        st.button("🏈 All NFL picks", on_click=choose, args=(None,), key="home", width="stretch")
         st.subheader("Games")
         for g in slate:
             kick = pd.Timestamp(g["commence_time"]).tz_convert(EASTERN)
-            st.button(f"{label(g['away_team'])}  \n@ {label(g['home_team'])}  \n{kick:%a %I:%M %p}",
-                      key=g["id"], on_click=choose, args=(g["id"],),
+            st.button(f"{label(g['away_team'])}  \n{label(g['home_team'])}  \n{kick:%a %b %d · %I:%M %p}",
+                      key=g["id"], on_click=choose, args=(g["id"],), width="stretch",
                       type="primary" if g["id"] == current else "secondary")
 
 
