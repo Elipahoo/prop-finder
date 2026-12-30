@@ -71,18 +71,19 @@ section[data-testid="stSidebar"] {background:#14143a}
 [data-testid="stExpandSidebarButton"]::after,[data-testid="stSidebarCollapsedControl"] button::after
   {content:"All games";font-weight:800;margin-left:.35rem;white-space:nowrap;color:#16062b}
 [data-testid="stExpandSidebarButton"] span {color:#16062b}
-section[data-testid="stSidebar"] div.stButton > button {width:100%;height:124px;border-radius:14px;
-  padding:.6rem 1rem;justify-content:flex-start;text-align:left;background:#23235a;color:#fff;
-  border:2px solid #3d3d85}
-section[data-testid="stSidebar"] div.stButton > button:hover {border-color:#ffd600}
-section[data-testid="stSidebar"] div.stButton > button[kind="primary"] {border-color:#ffd600;background:#5b1d6e}
-section[data-testid="stSidebar"] div.stButton > button p {font-size:.95rem;font-weight:700;
-  line-height:2.1;text-align:left;white-space:pre-line}
-section[data-testid="stSidebar"] button p img {width:26px !important;height:26px !important;
-  max-height:26px !important;object-fit:contain;vertical-align:middle;margin-right:.6rem;
-  background:#fff;border-radius:50%;padding:2px}
-section[data-testid="stSidebar"] .st-key-home button {height:auto;justify-content:center;
-  background:#ffd600;color:#16062b;border:0}
+a.gbox {display:block;box-sizing:border-box;width:100%;margin-bottom:.7rem;padding:.75rem .9rem;
+  border-radius:14px;background:#23235a;border:2px solid #3d3d85;color:#fff !important;
+  text-decoration:none !important}
+a.gbox:hover {border-color:#ffd600}
+a.gbox.on {border-color:#ffd600;background:#5b1d6e}
+a.gbox.all {background:#ffd600;color:#16062b !important;border:0;text-align:center;font-weight:800}
+.gteam {display:grid;grid-template-columns:34px 1fr;column-gap:.7rem;align-items:center;
+  height:40px;font-weight:700}
+.glogo {width:34px;height:34px;border-radius:50%;background:#fff;display:flex;align-items:center;
+  justify-content:center}
+.glogo img {width:28px;height:28px;object-fit:contain}
+.gdate {border-top:1px solid #ffffff33;margin-top:.4rem;padding-top:.4rem;text-align:center;
+  font-size:.8rem;color:#cfcff5}
 </style>
 """, unsafe_allow_html=True)
 
@@ -189,18 +190,19 @@ def sidebar(slate, current):
         info = teams()
     except Exception:
         info = {}
-    def label(name):
+    def line(name):
         logo = info.get(name, {}).get("logo")
-        short = name.split()[-1]  # nickname only, so every box has the same three lines
-        return f"![]({logo}) {short}" if logo else short
+        img = f'<img src="{logo}" alt="">' if logo else "🏈"
+        return f'<div class="gteam"><span class="glogo">{img}</span><span>{html.escape(name.split()[-1])}</span></div>'
+    out = ['<a class="gbox all" href="?" target="_self">🏈 All NFL picks</a>']
+    for g in slate:
+        kick = pd.Timestamp(g["commence_time"]).tz_convert(EASTERN)
+        on = " on" if g["id"] == current else ""
+        out.append(f'<a class="gbox{on}" href="?game={g["id"]}" target="_self">{line(g["away_team"])}'
+                   f'{line(g["home_team"])}<div class="gdate">{kick:%a %b %d · %I:%M %p} ET</div></a>')
     with st.sidebar:
-        st.button("🏈 All NFL picks", on_click=choose, args=(None,), key="home", width="stretch")
         st.subheader("Games")
-        for g in slate:
-            kick = pd.Timestamp(g["commence_time"]).tz_convert(EASTERN)
-            st.button(f"{label(g['away_team'])}  \n{label(g['home_team'])}  \n{kick:%a %b %d · %I:%M %p}",
-                      key=g["id"], on_click=choose, args=(g["id"],), width="stretch",
-                      type="primary" if g["id"] == current else "secondary")
+        st.markdown("".join(out), unsafe_allow_html=True)
 
 
 def start(s, event_id=None):
