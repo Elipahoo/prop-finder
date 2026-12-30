@@ -13,9 +13,10 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import streamlit as st
 
+import checks
 import prop_edge_finder as pef
 
-st.set_page_config(page_title="NFL Prop Edge Finder", page_icon="🏈", layout="wide")
+st.set_page_config(page_title="NFL Prop Edge Finder", page_icon="🏈", layout="wide", initial_sidebar_state="expanded")
 
 
 def secret(name, default=""):
@@ -61,9 +62,12 @@ h1,h2,h3 {font-family:'Barlow Condensed',sans-serif !important;text-transform:up
 div.stButton > button {width:100%;border-radius:99px;font-weight:700;border:0;color:#16062b;
   background:linear-gradient(90deg,#ffd600,#ff8a00)}
 div.stButton > button:disabled {background:#4a4a70;color:#cfcfe6}
+.why {background:#1c1c45;border-left:6px solid #ffd600;border-radius:10px;color:#fff;
+  padding:.7rem .9rem;margin:-.5rem 0 1rem;font-size:.86rem}
+.q {background:#ffd600;color:#14142b;font-weight:800;border-radius:6px;padding:.15rem .5rem;margin-left:.3rem}
+section[data-testid="stSidebar"] {background:#14143a}
+section[data-testid="stSidebar"] button p {font-size:.85rem;line-height:1.9}
 </style>
-<div class="hero"><h1>🏈 NFL Prop Edge Finder</h1>
-<div>FanDuel player props compared with recent form, matchup history and injuries.</div></div>
 """, unsafe_allow_html=True)
 
 if "event_ids" not in inspect.signature(pef.find_edges).parameters:
@@ -88,6 +92,23 @@ def injuries():
 @st.cache_data(ttl=1800, show_spinner=False)
 def games():
     return pef.list_games()
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def forecast(home_team, kickoff):
+    return checks.weather(home_team, kickoff)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def notes():
+    return checks.injury_notes()
+
+
+def attempt(fn, *args):
+    try:
+        return fn(*args)
+    except Exception:
+        return None
 
 
 def pull(s, event_id=None):
@@ -141,7 +162,28 @@ def matchup(g, n):
 
 
 def choose(game_id):
-    st.session_state["game"] = game_id
+    if game_id:
+        st.query_params["game"] = game_id
+    else:
+        st.query_params.clear()
+
+
+def sidebar(slate, current):
+    try:
+        info = teams()
+    except Exception:
+        info = {}
+    def label(name):
+        logo = info.get(name, {}).get("logo")
+        return f"![]({logo}) {name}" if logo else name
+    with st.sidebar:
+        st.button("🏈 All NFL picks", on_click=choose, args=(None,), key="home")
+        st.subheader("Games")
+        for g in slate:
+            kick = pd.Timestamp(g["commence_time"]).tz_convert(EASTERN)
+            st.button(f"{label(g['away_team'])}  \n@ {label(g['home_team'])}  \n{kick:%a %I:%M %p}",
+                      key=g["id"], on_click=choose, args=(g["id"],),
+                      type="primary" if g["id"] == current else "secondary")
 
 
 def start(s, event_id=None):
@@ -151,15 +193,41 @@ def start(s, event_id=None):
         threading.Thread(target=pull, args=(s, event_id), daemon=True).start()
 
 
-def cards(picks):
+def reason(r, report):
+    """Short answer to: why is the edge this size?"""
+    model = checks.chance(r["market"], r["side"], r["line"], r["projection"], r["history"])
+    book = model - r["edge"]
+    last10 = r["history"][-10:]
+    hits = sum(v > r["line"] if r["side"] == "Over" else v < r["line"] for v in last10)
+    bits = [f"<b>Why {r['edge']:.1%}:</b> the model gives this about a {model:.0%} chance, and FanDuel's "
+            f"odds imply about {book:.0%}. The edge is the difference.",
+            f"Projection {r['projection']:.1f} vs line {r['line']}. Went {r['side'].lower()} this line in "
+            f"{hits} of the last {len(last10)}; averaged {sum(r['history'][-5:]) / len(r['history'][-5:]):.1f} "
+            "over the last 5."]
+    if r["vs_opp_avg"] is not None:
+        bits.append(f"Averaged {r['vs_opp_avg']:.1f} in {r['games_vs_opp']} game(s) vs {r['opponent']}.")
+    a = r.get("adjust")
+    if a:
+        bits.append(f"Adjusted because {html.escape(a['name'])} is out.")
+    if r["checks"][0].startswith("Projection lowered"):
+        bits.append(html.escape(r["checks"][0]))
+    return "<br>".join(bits)
+
+
+def cards(picks, report):
     good = [r for r in picks if not (r.get("adjust") or {}).get("unresolved")][:3]
     for col, r in zip(st.columns(3), good):
-        flag = f"⚠️ {r['status']}" if r["status"] else ("⚠️ Check news" if r["edge"] > .2 else "")
+        flag = ""
+        if r["status"]:
+            flag = f'<span class="q">{r["status"].upper()}</span>'
+        elif r["edge"] > .2:
+            flag = "⚠️ Check news"
         col.markdown(f"""<div class="card"><div class="who">{html.escape(r['player'])}</div>
 <div class="muted">{NAMES[r['market']]} · vs {html.escape(str(r['opponent']))}</div>
 <span class="tag {r['side'].lower()}">{r['side']} {r['line']} ({r['odds']:+d})</span>
 <div><span class="edge">{r['edge']:.1%}</span> edge</div>
-<div class="muted">Projection {r['projection']:.1f} {flag}</div></div>""", unsafe_allow_html=True)
+<div class="muted">Projection {r['projection']:.1f} {flag}</div></div>
+<div class="why">{reason(r, report)}</div>""", unsafe_allow_html=True)
 
 
 def details(picks, report):
@@ -175,7 +243,7 @@ def details(picks, report):
     with why:
         for r in picks[:10]:
             with st.expander(f"{r['player']}: {r['side']} {r['line']} {NAMES[r['market']].lower()}"):
-                st.markdown("\n".join(f"- {t}" for t in pef.explain(r, report)))
+                st.markdown("\n".join(f"- {t}" for t in r["checks"] + pef.explain(r, report)))
 
 
 s = store_v6()
@@ -201,6 +269,7 @@ except Exception:
     slate = []
     st.warning("Couldn't load the game list.")
 
+top = st.container()
 c1, c2 = st.columns([1, 2])
 search = c1.text_input("Search for a player")
 market = c2.pills("Stat", ["All"] + list(NAMES.values()), default="All") or "All"
@@ -210,7 +279,11 @@ with st.expander("More filters"):
 
 now_utc = pd.Timestamp.now(tz="UTC")
 view = []
+homes = {g["id"]: g["home_team"] for g in slate}
+injury_news = attempt(notes)
 for r in s["rows"]:
+    home = homes.get(r["event_id"])
+    r = checks.apply(r, attempt(forecast, home, r["kickoff"]) if home else None, injury_news)
     own = pef.injury_context(r, report)[0] if report else None
     status = own["status"] if own else ""
     if (pd.Timestamp(r["kickoff"]) > now_utc and status not in pef.SIT
@@ -219,21 +292,21 @@ for r in s["rows"]:
         view.append({**r, "status": status})
 view.sort(key=lambda r: r["edge"], reverse=True)
 
-st.header("Top 3 across the NFL")
-if view:
-    cards(view)
-else:
-    st.info("No picks to show yet, or nothing matches your filters.")
-if s["when"]:
-    st.caption(f"Full slate pulled {s['when']:%a %b %d, %I:%M %p} ET"
-               + (f" · {s['credits']} credits left" if s["credits"] else ""))
-
 slate = [g for g in slate if pd.Timestamp(g["commence_time"]) > now_utc]
-game = next((g for g in slate if g["id"] == st.session_state.get("game")), None)
+game = next((g for g in slate if g["id"] == st.query_params.get("game")), None)
+sidebar(slate, game["id"] if game else None)
+picks = [r for r in view if r["event_id"] == game["id"]] if game else view
+
+with top:
+    if game:
+        matchup(game, len(picks))
+    st.header("Top 3 in this game" if game else "Top 3 across the NFL")
+    if picks:
+        cards(picks, report)
+    else:
+        st.info("No picks to show yet, or nothing matches your filters.")
+
 if game:
-    st.button("← All games", on_click=choose, args=(None,))
-    picks = [r for r in view if r["event_id"] == game["id"]]
-    matchup(game, len(picks))
     last = s["game_pulled"].get(game["id"]) or s["when"]
     s["updates"] = [t for t in s["updates"] if now - t < dt.timedelta(days=1)]
     fresh = last is not None and now - last < dt.timedelta(hours=GAME_WAIT_HOURS)
@@ -245,21 +318,11 @@ if game:
     if last:
         st.caption(f"These lines are from {last:%a %I:%M %p} ET. Updates unlock after "
                    f"{GAME_WAIT_HOURS} hours, up to {DAILY_UPDATES} a day.")
-    if picks:
-        cards(picks)
-        details(picks, report)
-    else:
-        st.info("No picks for this game with these filters.")
-else:
-    st.header("Pick a game")
-    cols = st.columns(2)
-    for i, g in enumerate(slate):
-        with cols[i % 2]:
-            matchup(g, sum(r["event_id"] == g["id"] for r in view))
-            st.button("See best lines", key=g["id"], on_click=choose, args=(g["id"],))
-    if view:
-        st.header("Every pick")
-        details(view, report)
+elif s["when"]:
+    st.caption(f"Full slate pulled {s['when']:%a %b %d, %I:%M %p} ET"
+               + (f" · {s['credits']} credits left" if s["credits"] else ""))
+if picks:
+    details(picks, report)
 
 st.caption("A research tool, not betting advice. The model is untested.")
 if busy:
