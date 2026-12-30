@@ -82,7 +82,7 @@ a.gbox.all {background:#ffd600;color:#16062b !important;border:0;text-align:cent
 .glogo {width:34px;height:34px;border-radius:50%;background:#fff;display:flex;align-items:center;
   justify-content:center}
 .glogo img {width:28px;height:28px;object-fit:contain}
-.gdate {border-top:1px solid #ffffff33;margin-top:.4rem;padding-top:.4rem;text-align:center;
+.gdate {display:block;border-top:1px solid #ffffff33;margin-top:.4rem;padding-top:.4rem;text-align:center;
   font-size:.8rem;color:#cfcff5}
 </style>
 """, unsafe_allow_html=True)
@@ -193,16 +193,16 @@ def sidebar(slate, current):
     def line(name):
         logo = info.get(name, {}).get("logo")
         img = f'<img src="{logo}" alt="">' if logo else "🏈"
-        return f'<div class="gteam"><span class="glogo">{img}</span><span>{html.escape(name.split()[-1])}</span></div>'
+        return f'<span class="gteam"><span class="glogo">{img}</span><span>{html.escape(name.split()[-1])}</span></span>'
     out = ['<a class="gbox all" href="?" target="_self">🏈 All NFL picks</a>']
     for g in slate:
         kick = pd.Timestamp(g["commence_time"]).tz_convert(EASTERN)
         on = " on" if g["id"] == current else ""
         out.append(f'<a class="gbox{on}" href="?game={g["id"]}" target="_self">{line(g["away_team"])}'
-                   f'{line(g["home_team"])}<div class="gdate">{kick:%a %b %d · %I:%M %p} ET</div></a>')
+                   f'{line(g["home_team"])}<span class="gdate">{kick:%a %b %d · %I:%M %p} ET</span></a>')
     with st.sidebar:
         st.subheader("Games")
-        st.markdown("".join(out), unsafe_allow_html=True)
+        st.markdown(f'<div>{"".join(out)}</div>', unsafe_allow_html=True)
 
 
 def start(s, event_id=None):
